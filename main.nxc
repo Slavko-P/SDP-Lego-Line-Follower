@@ -8,9 +8,9 @@
 #define MOTOR_BOTH OUT_AC
 
 // PID constants
-#define KP 1
-#define KI 1
-#define KD 1
+#define KP 0.0001
+#define KI 0.0001
+#define KD 0.0001
 
 struct PID {
     float output;
@@ -72,6 +72,10 @@ void print_debug(PID pid) {
     */
 }
 
+int max(int a, int b) {
+    return (a > b) ? a : b;
+}
+
 task main() {
     // init
     PID ctrl;
@@ -80,6 +84,7 @@ task main() {
     ctrl.integral = 0;
 
     long last_time = CurrentTick();
+    int base = 80;
 
     SetSensorLight(LIGHT_LEFT);
     SetSensorLight(LIGHT_RIGHT);
@@ -91,6 +96,8 @@ task main() {
         last_time = current_time;
 
         ctrl = pid_calc(get_light(LIGHT_LEFT, left_dif), get_light(LIGHT_RIGHT, right_dif), dt, ctrl);
+        OnFwd(MOTOR_LEFT, max(base - ctrl.output, 0));
+        OnFwd(MOTOR_RIGHT, max(base + ctrl.output, 0));
 
         print_debug(ctrl);
         Wait(100);
