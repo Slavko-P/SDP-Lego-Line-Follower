@@ -1,1 +1,100 @@
+// Sensors
+#define LIGHT_LEFT IN_4
+#define LIGHT_RIGHT IN_1
+
+// Motors
+#define MOTOR_LEFT OUT_A
+#define MOTOR_RIGHT OUT_C
+#define MOTOR_BOTH OUT_AC
+
+// PID constants
+#define KP 1
+#define KI 1
+#define KD 1
+
+struct PID {
+    float output;
+    int prev_error;
+    float integral;
+};
+
+PID pid_calc(int sensor_left, int sensor_right, float delta_time, PID pid) {
+    int error = sensor_right - sensor_left;
+    pid.integral += error * delta_time;
+    float derivative = (delta_time == 0) ? 0 : ((error - pid.prev_error) / delta_time);
+    float output = KP * error + KI * pid.integral + KD * derivative;
+
+    pid.output = output;
+    pid.prev_error = error;
+    return pid;
+}
+
+int left_dif = 0;
+int right_dif = 0;
+
+void calibrate() {
+    long end = CurrentTick() + 2000;
+    while (CurrentTick() < end) {
+        left_dif = Sensor(LIGHT_LEFT);
+        right_dif = Sensor(LIGHT_RIGHT);
+        Wait(1);
+    }
+}
+
+int get_light(int port, int cal) {
+    const int min = 0;
+    const int max = 100;
+    
+    int real = Sensor(port) - cal;
+    int norm = (real - min) * 100 / (max - min);
+
+    return norm;
+}
+
+void print_debug(PID pid) {
+    ClearScreen();
+    TextOut(0, LCD_LINE5, "Data.output:");
+    NumOut(60, LCD_LINE5, pid.output);
+    TextOut(0, LCD_LINE6, "Integral");
+    NumOut(60, LCD_LINE6, pid.integral);
+    TextOut(0, LCD_LINE7, "prev error");
+    NumOut(60, LCD_LINE7, pid.prev_error);
+
+    TextOut(0, LCD_LINE1, "Left:");
+    NumOut(60, LCD_LINE1, get_light(LIGHT_LEFT, left_dif));
+    //TextOut(0, LCD_LINE2, "Middle:");
+    //NumOut(60, LCD_LINE2, get_light(MID_LIGHT, mid_dif));
+    TextOut(0, LCD_LINE3, "Right:");
+    NumOut(60, LCD_LINE3, get_light(LIGHT_RIGHT, right_dif));
+    /*
+    TextOut(0, LCD_LINE4, "Distance:");
+    NumOut(60, LCD_LINE4, SensorUS(IN_2));
+    */
+}
+
+task main() {
+    // init
+    PID ctrl;
+    ctrl.output = 0;
+    ctrl.prev_error = 0;
+    ctrl.integral = 0;
+
+    long last_time = CurrentTick();
+
+    SetSensorLight(LIGHT_LEFT);
+    SetSensorLight(LIGHT_RIGHT);
+    calibrate();
+
+    while(true) {
+        long current_time = CurrentTick();
+        long dt = current_time - last_time;
+        last_time = current_time;
+
+        ctrl = pid_calc(get_light(LIGHT_LEFT, left_dif), get_light(LIGHT_RIGHT, right_dif), dt, ctrl);
+
+        print_debug(ctrl);
+        Wait(100);
+    }
+}
+
 
