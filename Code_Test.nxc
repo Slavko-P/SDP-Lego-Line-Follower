@@ -1,0 +1,157 @@
+// #define DBG_SCR 1
+
+#define ULT_SOUND IN_2
+
+#define LIGHT_LEFT IN_4
+#define LIGHT_MID IN_3
+#define LIGHT_RIGHT IN_1
+
+#define MOTOR_LEFT OUT_C
+#define MOTOR_RIGHT OUT_A
+#define MOTOR_MID OUT_B
+#define MOTOR_BOTH OUT_AC
+
+// Working values -> (5 , 0.0001, 10)
+// PID Controller constants
+#define KP 5
+#define KI 0.0001
+#define KD 10
+
+struct PID {
+    float last_err;
+    float output;
+    float integral;
+};
+
+int clip(const int val, const int min, const int max) {
+    if (val <= min)
+        return min;
+    if (val >= max)
+        return max;
+    else
+        return val;
+}
+
+PID pid_ctrl(const int sensor_left, const int sensor_right, const int dtime, const PID pid) {
+    const float current_err = sensor_left - sensor_right;
+    const float integral = pid.integral + current_err * dtime;
+    const float derivative = (dtime > 0) ? ((current_err - pid.last_err) / dtime) : 0;
+    const float output = KP * current_err + KI * integral + KD * derivative;
+    
+    PID result;
+    result.last_err = current_err;
+    result.output = output;
+    // anti integral wind-up
+    result.integral = clip(integral, -5000, 5000);
+
+    return result;
+}
+
+int left_dif = 0;
+int mid_dif = 0;
+int right_dif = 0;
+
+void calibrate() {
+    long end = CurrentTick() + 1000;
+    while (CurrentTick() < end) {
+        left_dif = Sensor(LIGHT_LEFT);
+        mid_dif = Sensor(LIGHT_MID);
+        right_dif = Sensor(LIGHT_RIGHT);
+        Wait(1);
+    }
+}
+
+int get_light(const int port, const int cal) {
+    return Sensor(port) - cal;
+
+    const int min = 0;
+    const int max = 100;
+    
+    int real = Sensor(port) - cal;
+    int norm = (real - min) * 100 / (max - min);
+
+    return clip(norm, 0, 100);
+}
+
+void fmt_out(const int line, const string str, const float num) {
+    TextOut(0, line, str);
+    NumOut((StrLen(str) - 1) * 8, line, num);
+}
+
+int redraw = 0;
+void print_debug(PID data) {
+    if (redraw >= 60) {
+        ClearScreen();
+
+        // PID debug
+        fmt_out(LCD_LINE1, "Out:", data.output);
+        fmt_out(LCD_LINE2, "Err:", data.last_err);
+        fmt_out(LCD_LINE3, "Int:", data.integral);
+
+        // Sensors debug
+        fmt_out(LCD_LINE5, "Left:", get_light(LIGHT_LEFT, left_dif));
+        fmt_out(LCD_LINE6, "Mid:", get_light(LIGHT_MID, mid_dif));
+        fmt_out(LCD_LINE7, "Right:", get_light(LIGHT_RIGHT, right_dif));
+        fmt_out(LCD_LINE8, "Dist:", SensorUS(ULT_SOUND));
+    
+        redraw = 0;
+    }
+    redraw++;
+}
+
+void turn() {
+    long end_time = CurrentTick() + 1600;
+    while (end_time - CurrentTick() > 0) {
+        OnFwd(MOTOR_LEFT, 40);
+        OnFwd(MOTOR_RIGHT, -40);
+    }
+}
+
+void drive(int left, int right) {
+    int norm_left = clip(left, 0, 80);
+    int norm_right = clip(right, 0, 80);
+
+    OnFwd(MOTOR_LEFT, norm_left);
+    OnFwd(MOTOR_RIGHT, norm_right);
+}
+
+void motor_stop() {
+    Off(MOTOR_LEFT);
+    Off(MOTOR_RIGHT);
+}
+
+task main() {
+    SetSensorLight(LIGHT_LEFT);
+    SetSensorLight(LIGHT_MID);
+    SetSensorLight(LIGHT_RIGHT);
+    SetSensorLowspeed(ULT_SOUND);
+    calibrate();
+
+    long last_time = CurrentTick();
+    
+    PID steering;
+    steering.output = 0;
+    steering.last_err = 0;
+    steering.integral = 0;
+
+    const int base_speed = 40;
+
+    while(true) {
+        long current_time = CurrentTick();
+        int dtime = current_time - last_time;
+        last_time = current_time; 
+
+        int left = get_light(LIGHT_LEFT, left_dif);
+        int right = get_light(LIGHT_RIGHT, right_dif);
+        steering = pid_ctrl(left, right, dtime, steering);
+
+        OnRev(MOTOR_LEFT, clip(base_speed - steering.output, -80, 80));
+        OnRev(MOTOR_RIGHT, clip(base_speed + steering.output, -80, 80));
+
+        #ifdef DBG_SCR
+        print_debug(steering);
+        #endif 
+
+        Wait(10);
+    }
+}
