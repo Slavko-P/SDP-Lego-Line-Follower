@@ -1,5 +1,3 @@
-// #define DBG_SCR 1
-
 #define ULT_SOUND IN_2
 
 #define LIGHT_LEFT IN_4
@@ -12,15 +10,15 @@
 #define MOTOR_BOTH OUT_AC
 
 #define STATE_LINE 1
-#define STATE_TURN 2
+#define STATE_WALL 2
 #define STATE_LOST 3
 #define STATE_FIN 4
 
-// Working values -> (5 , 0.0001, 15)
+// Working values -> (5 , 0.0001, 15), (6 , 0.0001, 15)
 // PID Controller constants
-#define KP 5
+#define KP 6
 #define KI 0.0001
-#define KD 15
+#define KD 20
 
 struct PID {
     float last_err;
@@ -29,6 +27,15 @@ struct PID {
 };
 
 int clip(const int val, const int min, const int max) {
+    if (val <= min)
+        return min;
+    if (val >= max)
+        return max;
+    else
+        return val;
+}
+
+float float_clip(const float val, const float min, const float max) {
     if (val <= min)
         return min;
     if (val >= max)
@@ -47,18 +54,34 @@ PID pid_ctrl(const int sensor_left, const int sensor_right, const int dtime, con
     result.last_err = current_err;
     result.output = output;
     // anti integral wind-up
-    result.integral = clip(integral, -5000, 5000);
+    result.integral = float_clip(integral, -5000, 5000);
 
     return result;
 }
 
+// get average value of sensor right and left dif, and tape
 int dif = 0;
+int tape = 0;
+int floor_l = 0;
+int floor_r = 0;
 void calibrate() {
+    long sum_d = 0, sum_t = 0, sum_floor_l = 0, sum_floor_r = 0;
+    int n = 0;
     long end = CurrentTick() + 1000;
     while (CurrentTick() < end) {
-        dif = Sensor(LIGHT_LEFT) - Sensor(LIGHT_RIGHT);
-        Wait(1);
+        sum_d += Sensor(LIGHT_LEFT) - Sensor(LIGHT_RIGHT);
+        sum_t += Sensor(LIGHT_MID);
+
+        sum_floor_l += Sensor(LIGHT_LEFT);
+        sum_floor_r += Sensor(LIGHT_RIGHT);
+
+        n++;
+        Wait(5);
     }
+    dif = sum_d / n;
+    tape = sum_t / n;
+    floor_l = sum_floor_l / n;
+    floor_r = sum_floor_r / n;
 }
 
 void fmt_out(const int line, const string str, const float num) {
@@ -87,17 +110,113 @@ void print_debug(const PID data) {
     redraw++;
 }
 
-void turn() {
-    long end_time = CurrentTick() + 2000;
-    while (end_time - CurrentTick() > 0) {
-        OnFwd(MOTOR_LEFT, 40);
-        OnFwd(MOTOR_RIGHT, -40);
-    }
+#define FLOOR_TOL 8
+#define TAPE_CLOSE 5
+
+bool line_visible() {
+    bool l = abs(Sensor(LIGHT_LEFT) - floor_l) >= FLOOR_TOL;
+    bool r = abs(Sensor(LIGHT_RIGHT) - floor_r) >= FLOOR_TOL;
+    bool m = abs(Sensor(LIGHT_MID) - tape) < 2 * TAPE_CLOSE;
+    return l || r || m;
 }
 
 void motor_stop() {
     Off(MOTOR_LEFT);
     Off(MOTOR_RIGHT);
+}
+
+bool on_tape() {
+    return abs(Sensor(LIGHT_MID) - tape) < TAPE_CLOSE;
+}
+
+int state = STATE_LINE;
+bool already_turned = false;
+void turn() {
+    if (already_turned) {
+        state = STATE_FIN;
+        return;
+    }
+
+    motor_stop();
+    Wait(500);
+    // get off tape
+    RotateMotorEx(MOTOR_BOTH, 60, 190, -100, true, true);
+
+    OnFwd(MOTOR_LEFT, -50);
+    OnFwd(MOTOR_RIGHT, 50);
+    // find line next rotation
+    while (!on_tape()) {
+        Wait(1);
+    }
+
+    motor_stop();
+    PlaySound(SOUND_LOW_BEEP);
+    already_turned = true;
+}
+
+#define LOST_TIME 1000
+#define SEARCH_STEP_DEG 120 
+#define SEARCH_PHASES 7
+#define SEARCH_TIMEOUT 10000
+#define SEARCH_SPEED 30
+
+// sweep motion
+void pivot(const int dir, const int speed) {
+    // same direction as before: OnRev(L, -dir*speed) == OnFwd(L, dir*speed)
+    OnFwdReg(MOTOR_LEFT,  dir * speed, OUT_REGMODE_SPEED);
+    OnFwdReg(MOTOR_RIGHT, -dir * speed, OUT_REGMODE_SPEED);
+}
+
+// turns the robot into a broom
+bool find_line(int dir) {
+    long timeout = CurrentTick() + SEARCH_TIMEOUT;
+    int i, hits, limit;
+
+    for (i = 1; i <= SEARCH_PHASES; i++) {
+        limit = i * SEARCH_STEP_DEG;
+        ResetRotationCount(MOTOR_LEFT);
+        pivot(dir, SEARCH_SPEED);
+        hits = 0;
+
+        while (abs(MotorRotationCount(MOTOR_LEFT)) < limit) {
+            if (CurrentTick() > timeout) {
+                motor_stop();
+                return false;
+            }
+            if (on_tape()) hits++; else hits = 0;
+            if (hits >= 2) {
+                motor_stop();
+                return true;
+            }
+            Wait(1);
+        }
+
+        motor_stop();
+        Wait(100);
+        dir = -dir;
+    }
+    return false;
+}
+
+int in_row = 0;
+int read_dist = 0;
+bool is_wall() {
+     if (read_dist <= 3) {
+        read_dist++;
+        return false;
+     }
+    
+    read_dist = 0;
+
+    if (SensorUS(ULT_SOUND) < 20) {
+        if (in_row >= 3) {
+            in_row = 0;
+            return true;
+        } else
+            in_row++;
+    }
+
+    return false;
 }
 
 task main() {
@@ -114,10 +233,51 @@ task main() {
     steering.last_err = 0;
     steering.integral = 0;
 
-    const int base_speed = 40;
-    int state = STATE_LINE;
+    const int base_speed = 55;
+    
+    int last_dir = 1;
+    long lost_since = 0;
 
     while(true) {
+        if (state == STATE_FIN) {
+            motor_stop();
+            PlaySound(SOUND_LOW_BEEP);
+            PlaySound(SOUND_LOW_BEEP);
+            break;
+        }
+
+        if (state == STATE_WALL) {
+            turn();
+            
+            // reset everything
+            steering.output = 0;
+            steering.last_err = 0;
+            steering.integral = 0;
+            last_time = CurrentTick();
+            lost_since = 0;
+            
+            state = STATE_LINE;
+            continue;
+        }
+
+        if (state == STATE_LOST) {
+            motor_stop();
+            PlaySound(SOUND_DOWN);
+
+            if (find_line(last_dir)) {
+                PlaySound(SOUND_FAST_UP);
+                steering.output = 0;
+                steering.last_err = 0;
+                steering.integral = 0;
+                last_time = CurrentTick();
+                lost_since = 0;
+                state = STATE_LINE;
+            } else {
+                state = STATE_FIN; // found nothing, RIP
+            }
+            continue;
+        }
+
         long current_time = CurrentTick();
         int dtime = current_time - last_time;
         last_time = current_time; 
@@ -126,12 +286,26 @@ task main() {
         int right = Sensor(LIGHT_RIGHT) + dif;
         steering = pid_ctrl(left, right, dtime, steering);
 
-        OnRev(MOTOR_LEFT, clip(base_speed - steering.output, -100, 100));
-        OnRev(MOTOR_RIGHT, clip(base_speed + steering.output, -100, 100));
+        OnRev(MOTOR_LEFT, clip(base_speed - steering.output, -95, 95));
+        OnRev(MOTOR_RIGHT, clip(base_speed + steering.output, -95, 95));
 
-        #ifdef DBG_SCR
-        print_debug(steering);
-        #endif 
+        if (steering.output > 10) last_dir = 1;
+        else if (steering.output < -10) last_dir = -1;
+
+        // check if lost
+        if (line_visible()) {
+            lost_since = 0;
+        } else if (lost_since == 0) {
+            lost_since = current_time;
+        } else if (current_time - lost_since > LOST_TIME) {
+            state = STATE_LOST;
+        }
+
+        // print_debug(steering);
+
+        if (is_wall()) {
+            state = STATE_WALL;
+        }
 
         Wait(10);
     }
