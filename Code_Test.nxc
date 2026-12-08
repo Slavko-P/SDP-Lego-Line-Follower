@@ -110,7 +110,7 @@ void print_debug(const PID data) {
     redraw++;
 }
 
-#define FLOOR_TOL 10
+#define FLOOR_TOL 20
 #define TAPE_CLOSE 5
 
 bool on_tape() {
@@ -146,10 +146,10 @@ void turn() {
     PlaySound(SOUND_LOW_BEEP);
 }
 
-#define LOST_TIME 200
+#define LOST_TIME 300
 #define CREEP_SPEED 20
 #define CREEP_TURN 20
-#define CREEP_STEP 120
+#define CREEP_STEP 100
 #define CREEP_PHASES 6
 #define CREEP_TIMEOUT 20000
 
@@ -181,7 +181,7 @@ bool creep_find_line(int dir) {
             if (hits >= 2) { motor_stop(); return true; }
             Wait(1);
         }
-        dir = -dir;   // next swing goes the other way and farther
+        dir = -dir; // next swing in other direction
     }
 
     motor_stop();
@@ -301,7 +301,7 @@ task main() {
         // CHECKS
 
         // check if lost
-        if (line_visible()) {
+        if (on_tape()) {
             lost_since = 0;
         } else if (lost_since == 0) {
             lost_since = current_time;
@@ -313,6 +313,7 @@ task main() {
 
         if (read_dist >= 10 & is_wall()) {
             state = STATE_WALL;
+            read_dist = 0;
         } else
             read_dist++;
 
