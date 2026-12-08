@@ -11,11 +11,16 @@
 #define MOTOR_MID OUT_B
 #define MOTOR_BOTH OUT_AC
 
-// Working values -> (5 , 0.0001, 10)
+#define STATE_LINE 1
+#define STATE_TURN 2
+#define STATE_LOST 3
+#define STATE_FIN 4
+
+// Working values -> (5 , 0.0001, 15)
 // PID Controller constants
 #define KP 5
 #define KI 0.0001
-#define KD 10
+#define KD 15
 
 struct PID {
     float last_err;
@@ -47,30 +52,13 @@ PID pid_ctrl(const int sensor_left, const int sensor_right, const int dtime, con
     return result;
 }
 
-int left_dif = 0;
-int mid_dif = 0;
-int right_dif = 0;
-
+int dif = 0;
 void calibrate() {
     long end = CurrentTick() + 1000;
     while (CurrentTick() < end) {
-        left_dif = Sensor(LIGHT_LEFT);
-        mid_dif = Sensor(LIGHT_MID);
-        right_dif = Sensor(LIGHT_RIGHT);
+        dif = Sensor(LIGHT_LEFT) - Sensor(LIGHT_RIGHT);
         Wait(1);
     }
-}
-
-int get_light(const int port, const int cal) {
-    return Sensor(port) - cal;
-
-    const int min = 0;
-    const int max = 100;
-    
-    int real = Sensor(port) - cal;
-    int norm = (real - min) * 100 / (max - min);
-
-    return clip(norm, 0, 100);
 }
 
 void fmt_out(const int line, const string str, const float num) {
@@ -79,8 +67,8 @@ void fmt_out(const int line, const string str, const float num) {
 }
 
 int redraw = 0;
-void print_debug(PID data) {
-    if (redraw >= 60) {
+void print_debug(const PID data) {
+    if (redraw >= 100) {
         ClearScreen();
 
         // PID debug
@@ -89,9 +77,9 @@ void print_debug(PID data) {
         fmt_out(LCD_LINE3, "Int:", data.integral);
 
         // Sensors debug
-        fmt_out(LCD_LINE5, "Left:", get_light(LIGHT_LEFT, left_dif));
-        fmt_out(LCD_LINE6, "Mid:", get_light(LIGHT_MID, mid_dif));
-        fmt_out(LCD_LINE7, "Right:", get_light(LIGHT_RIGHT, right_dif));
+        fmt_out(LCD_LINE5, "Left:", Sensor(LIGHT_LEFT));
+        fmt_out(LCD_LINE6, "Mid:", Sensor(LIGHT_MID));
+        fmt_out(LCD_LINE7, "Right:", Sensor(LIGHT_RIGHT));
         fmt_out(LCD_LINE8, "Dist:", SensorUS(ULT_SOUND));
     
         redraw = 0;
@@ -100,19 +88,11 @@ void print_debug(PID data) {
 }
 
 void turn() {
-    long end_time = CurrentTick() + 1600;
+    long end_time = CurrentTick() + 2000;
     while (end_time - CurrentTick() > 0) {
         OnFwd(MOTOR_LEFT, 40);
         OnFwd(MOTOR_RIGHT, -40);
     }
-}
-
-void drive(int left, int right) {
-    int norm_left = clip(left, 0, 80);
-    int norm_right = clip(right, 0, 80);
-
-    OnFwd(MOTOR_LEFT, norm_left);
-    OnFwd(MOTOR_RIGHT, norm_right);
 }
 
 void motor_stop() {
@@ -135,18 +115,19 @@ task main() {
     steering.integral = 0;
 
     const int base_speed = 40;
+    int state = STATE_LINE;
 
     while(true) {
         long current_time = CurrentTick();
         int dtime = current_time - last_time;
         last_time = current_time; 
 
-        int left = get_light(LIGHT_LEFT, left_dif);
-        int right = get_light(LIGHT_RIGHT, right_dif);
+        int left = Sensor(LIGHT_LEFT);
+        int right = Sensor(LIGHT_RIGHT) + dif;
         steering = pid_ctrl(left, right, dtime, steering);
 
-        OnRev(MOTOR_LEFT, clip(base_speed - steering.output, -80, 80));
-        OnRev(MOTOR_RIGHT, clip(base_speed + steering.output, -80, 80));
+        OnRev(MOTOR_LEFT, clip(base_speed - steering.output, -100, 100));
+        OnRev(MOTOR_RIGHT, clip(base_speed + steering.output, -100, 100));
 
         #ifdef DBG_SCR
         print_debug(steering);
