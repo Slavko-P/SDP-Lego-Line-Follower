@@ -18,7 +18,7 @@
 // PID Controller constants
 #define KP 6
 #define KI 0.0001
-#define KD 20
+#define KD 15
 
 struct PID {
     float last_err;
@@ -110,13 +110,17 @@ void print_debug(const PID data) {
     redraw++;
 }
 
-#define FLOOR_TOL 8
+#define FLOOR_TOL 10
 #define TAPE_CLOSE 5
+
+bool on_tape() {
+    return abs(Sensor(LIGHT_MID) - tape) < TAPE_CLOSE;
+}
 
 bool line_visible() {
     bool l = abs(Sensor(LIGHT_LEFT) - floor_l) >= FLOOR_TOL;
     bool r = abs(Sensor(LIGHT_RIGHT) - floor_r) >= FLOOR_TOL;
-    bool m = abs(Sensor(LIGHT_MID) - tape) < 2 * TAPE_CLOSE;
+    bool m = on_tape();
     return l || r || m;
 }
 
@@ -125,18 +129,7 @@ void motor_stop() {
     Off(MOTOR_RIGHT);
 }
 
-bool on_tape() {
-    return abs(Sensor(LIGHT_MID) - tape) < TAPE_CLOSE;
-}
-
-int state = STATE_LINE;
-bool already_turned = false;
 void turn() {
-    if (already_turned) {
-        state = STATE_FIN;
-        return;
-    }
-
     motor_stop();
     Wait(500);
     // get off tape
@@ -151,63 +144,52 @@ void turn() {
 
     motor_stop();
     PlaySound(SOUND_LOW_BEEP);
-    already_turned = true;
 }
 
-#define LOST_TIME 1000
-#define SEARCH_STEP_DEG 120 
-#define SEARCH_PHASES 7
-#define SEARCH_TIMEOUT 10000
-#define SEARCH_SPEED 30
+#define LOST_TIME 200
+#define CREEP_SPEED 20
+#define CREEP_TURN 20
+#define CREEP_STEP 120
+#define CREEP_PHASES 6
+#define CREEP_TIMEOUT 20000
 
-// sweep motion
-void pivot(const int dir, const int speed) {
-    // same direction as before: OnRev(L, -dir*speed) == OnFwd(L, dir*speed)
-    OnFwdReg(MOTOR_LEFT,  dir * speed, OUT_REGMODE_SPEED);
-    OnFwdReg(MOTOR_RIGHT, -dir * speed, OUT_REGMODE_SPEED);
-}
+bool creep_find_line(int dir) {
+    long timeout = CurrentTick() + CREEP_TIMEOUT;
+    int i, hits, target, heading, step;
 
-// turns the robot into a broom
-bool find_line(int dir) {
-    long timeout = CurrentTick() + SEARCH_TIMEOUT;
-    int i, hits, limit;
+    motor_stop();
+    ResetRotationCount(MOTOR_LEFT);
+    ResetRotationCount(MOTOR_RIGHT);
 
-    for (i = 1; i <= SEARCH_PHASES; i++) {
-        limit = i * SEARCH_STEP_DEG;
-        ResetRotationCount(MOTOR_LEFT);
-        pivot(dir, SEARCH_SPEED);
+    for (i = 1; i <= CREEP_PHASES; i++) {
+        target = dir * i * CREEP_STEP;
+        heading = MotorRotationCount(MOTOR_LEFT) - MotorRotationCount(MOTOR_RIGHT);
+        step = (target > heading) ? 1 : -1;
+
+        OnRevReg(MOTOR_LEFT,  CREEP_SPEED - step * CREEP_TURN, OUT_REGMODE_SPEED);
+        OnRevReg(MOTOR_RIGHT, CREEP_SPEED + step * CREEP_TURN, OUT_REGMODE_SPEED);
         hits = 0;
 
-        while (abs(MotorRotationCount(MOTOR_LEFT)) < limit) {
-            if (CurrentTick() > timeout) {
-                motor_stop();
-                return false;
-            }
-            if (on_tape()) hits++; else hits = 0;
-            if (hits >= 2) {
-                motor_stop();
-                return true;
-            }
+        while (true) {
+            heading = MotorRotationCount(MOTOR_LEFT) - MotorRotationCount(MOTOR_RIGHT);
+            if (step > 0 && heading >= target) break;
+            if (step < 0 && heading <= target) break;
+
+            if (CurrentTick() > timeout) { motor_stop(); return false; }
+
+            if (line_visible()) hits++; else hits = 0;
+            if (hits >= 2) { motor_stop(); return true; }
             Wait(1);
         }
-
-        motor_stop();
-        Wait(100);
-        dir = -dir;
+        dir = -dir;   // next swing goes the other way and farther
     }
+
+    motor_stop();
     return false;
 }
 
 int in_row = 0;
-int read_dist = 0;
 bool is_wall() {
-     if (read_dist <= 3) {
-        read_dist++;
-        return false;
-     }
-    
-    read_dist = 0;
-
     if (SensorUS(ULT_SOUND) < 20) {
         if (in_row >= 3) {
             in_row = 0;
@@ -215,7 +197,6 @@ bool is_wall() {
         } else
             in_row++;
     }
-
     return false;
 }
 
@@ -233,12 +214,18 @@ task main() {
     steering.last_err = 0;
     steering.integral = 0;
 
-    const int base_speed = 55;
+    const int base_speed = 40;
     
+    int read_dist = 0;
+
     int last_dir = 1;
     long lost_since = 0;
 
+    int state = STATE_LINE;
+    bool already_turned = false;
+
     while(true) {
+        // HANDLE STATES
         if (state == STATE_FIN) {
             motor_stop();
             PlaySound(SOUND_LOW_BEEP);
@@ -247,8 +234,22 @@ task main() {
         }
 
         if (state == STATE_WALL) {
+            if (already_turned) {
+                state = STATE_FIN;
+                continue;
+            }
+
             turn();
+            already_turned = true;
             
+            // in case 2nd turn
+            if (state == STATE_FIN) {
+                motor_stop();
+                PlaySound(SOUND_LOW_BEEP);
+                PlaySound(SOUND_LOW_BEEP);
+                break;
+            }
+
             // reset everything
             steering.output = 0;
             steering.last_err = 0;
@@ -264,20 +265,25 @@ task main() {
             motor_stop();
             PlaySound(SOUND_DOWN);
 
-            if (find_line(last_dir)) {
+            if (creep_find_line(last_dir)) {
                 PlaySound(SOUND_FAST_UP);
+
+                // reset everything
                 steering.output = 0;
                 steering.last_err = 0;
                 steering.integral = 0;
                 last_time = CurrentTick();
                 lost_since = 0;
+                
                 state = STATE_LINE;
             } else {
                 state = STATE_FIN; // found nothing, RIP
             }
             continue;
         }
+        // END OF HANDLE STATES
 
+        // NORMAL FOLLOW
         long current_time = CurrentTick();
         int dtime = current_time - last_time;
         last_time = current_time; 
@@ -286,11 +292,13 @@ task main() {
         int right = Sensor(LIGHT_RIGHT) + dif;
         steering = pid_ctrl(left, right, dtime, steering);
 
-        OnRev(MOTOR_LEFT, clip(base_speed - steering.output, -95, 95));
-        OnRev(MOTOR_RIGHT, clip(base_speed + steering.output, -95, 95));
+        OnRev(MOTOR_LEFT, clip(base_speed - steering.output, -80, 80));
+        OnRev(MOTOR_RIGHT, clip(base_speed + steering.output, -80, 80));
 
         if (steering.output > 10) last_dir = 1;
         else if (steering.output < -10) last_dir = -1;
+
+        // CHECKS
 
         // check if lost
         if (line_visible()) {
@@ -303,9 +311,10 @@ task main() {
 
         // print_debug(steering);
 
-        if (is_wall()) {
+        if (read_dist >= 10 & is_wall()) {
             state = STATE_WALL;
-        }
+        } else
+            read_dist++;
 
         Wait(10);
     }
